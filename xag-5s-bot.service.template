@@ -1,0 +1,18 @@
+[Unit]
+Description=XAG-5S-Silver (5-Engine All-Weather Silver Paper Trading Bot)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__INSTALL_DIR__
+ExecStart=__PYTHON_BIN__ -u __INSTALL_DIR__/bot_daemon.py
+Restart=always
+RestartSec=15
+StandardOutput=append:__INSTALL_DIR__/logs/bot.log
+StandardError=append:__INSTALL_DIR__/logs/bot.log
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
