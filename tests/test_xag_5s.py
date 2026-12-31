@@ -341,6 +341,52 @@ class TestXag5SInvariants(unittest.TestCase):
         self.assertEqual(parsed[0][0], 1798614900000)
         self.assertAlmostEqual(parsed[0][5], 1234.5)  # baseVol verified!
 
+    def test_13_basis_guard_blocks_extreme_adverse_allows_favorable_and_degrades(self):
+        """0.50% adverse basis guard blocks chasing extreme premium/discount, allows favorable side, and degrades gracefully if stale/missing."""
+        eng = PaperBotEngine(self.cfg, self.data_dir)
+        ts_idx_open = 1770000000000
+        ts_idx_close = ts_idx_open + 3600 * 1000 - 1
+        ref_ts = ts_idx_close + 15 * 60 * 1000  # 15m after closed index bar (fresh <= 120m)
+        ctx = {
+            "index_1h": [[ts_idx_open, 50.0, 50.1, 49.9, 50.0, 0.0, ts_idx_close]],
+            "index_1h_close": [ts_idx_close],
+        }
+        # 1) Normal +0.15% premium -> both LONG & SHORT allowed
+        self.assertTrue(eng._basis_guard_check(ctx, ref_ts, 50.075, "LONG")[0])
+        self.assertTrue(eng._basis_guard_check(ctx, ref_ts, 50.075, "SHORT")[0])
+        # 2) Extreme +0.60% premium (50.30 vs 50.00) -> LONG blocked, SHORT allowed (favorable!)
+        ok_l, reason_l = eng._basis_guard_check(ctx, ref_ts, 50.30, "LONG")
+        ok_s, _ = eng._basis_guard_check(ctx, ref_ts, 50.30, "SHORT")
+        self.assertFalse(ok_l)
+        self.assertIn("基差", reason_l)
+        self.assertTrue(ok_s)
+        # 3) Extreme -0.60% discount (49.70 vs 50.00) -> SHORT blocked, LONG allowed (favorable!)
+        self.assertFalse(eng._basis_guard_check(ctx, ref_ts, 49.70, "SHORT")[0])
+        self.assertTrue(eng._basis_guard_check(ctx, ref_ts, 49.70, "LONG")[0])
+        # 4) Stale index (> 120 min old) or missing index -> gracefully degrades to ALLOWED
+        stale_ts = ts_idx_close + 180 * 60 * 1000
+        self.assertTrue(eng._basis_guard_check(ctx, stale_ts, 55.0, "LONG")[0])
+        self.assertTrue(eng._basis_guard_check({"index_1h": [], "index_1h_close": []}, ref_ts, 55.0, "LONG")[0])
+
+    def test_14_index_parsers_drop_unclosed_bars(self):
+        """Both Bitget and OKX XAG/USD 1H index parsers must drop unclosed live candles."""
+        now_ms = 1798686000000 + 10 * 60 * 1000  # 10m inside the 1798686000000 1H bar
+        bg_rows = [
+            ["1798682400000", "40.43", "41.71", "40.39", "41.68", "0", "0"],  # closed
+            ["1798686000000", "41.68", "41.93", "41.45", "41.76", "0", "0"],  # unclosed
+        ]
+        bg_out = mf._bitget_parse_index_candles(bg_rows, "1h", now_ms)
+        self.assertEqual(len(bg_out), 1)
+        self.assertAlmostEqual(bg_out[0][4], 41.68)
+
+        okx_rows = [
+            ["1798686000000", "41.68", "41.93", "41.45", "41.76", "0"],  # unclosed (confirm=0)
+            ["1798682400000", "40.43", "41.71", "40.39", "41.68", "1"],  # closed (confirm=1)
+        ]
+        okx_out = mf._okx_parse_index_candles(okx_rows, "1h", now_ms)
+        self.assertEqual(len(okx_out), 1)
+        self.assertAlmostEqual(okx_out[0][4], 41.68)
+
 
 if __name__ == "__main__":
     unittest.main()

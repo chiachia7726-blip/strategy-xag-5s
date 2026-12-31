@@ -1,6 +1,6 @@
 {
   "strategy_name": "XAG-5S-Silver (5-Engine All-Weather Silver + Staged Dip Entry)",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "symbols": [
     "XAGUSDT"
   ],
@@ -28,6 +28,11 @@
       "lookback_records": 3,
       "half_size_4h_rate": 0.0002,
       "skip_entry_4h_rate": 0.0004
+    },
+    "basis_guard": {
+      "enabled": true,
+      "max_adverse_basis_pct": 0.005,
+      "max_index_age_minutes": 120
     },
     "dd_throttle": {
       "enabled": true,

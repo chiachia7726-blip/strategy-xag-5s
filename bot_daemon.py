@@ -154,6 +154,11 @@ def print_status(engine: PaperBotEngine) -> None:
             f"4H ADX={snap.get('adx4h',0):.1f} | 1D ADX={snap.get('adx1d',0):.1f} | "
             f"4H ATR={snap.get('atr4h_pct',0):.2f}% | 4H費率={snap.get('last_funding_4h_pct',0):+.4f}%"
         )
+        idx_px = snap.get("intl_index_px")
+        basis_pct = snap.get("intl_basis_pct")
+        idx_src = str(snap.get("index_source") or "").upper()
+        if idx_px and basis_pct is not None:
+            print(f"    國際銀價 ({idx_src or 'XAG/USD'}): {fmt_price(idx_px)} | 基差={basis_pct:+.3f}% (防呆門檻 ±{float(engine.acc.get('basis_guard',{}).get('max_adverse_basis_pct',0.005))*100:.2f}%)")
         print(
             f"    護盾: 牛空減半={'ON' if snap.get('bull_short_shield_active') else 'OFF'} | "
             f"熊多減半={'ON' if snap.get('bear_long_shield_active') else 'OFF'} | "

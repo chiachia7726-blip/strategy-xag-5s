@@ -159,6 +159,91 @@ def _bitget_fetch_funding(symbol: str, limit: int = 100) -> List[Dict[str, Any]]
     return out[-limit:]
 
 
+def _bitget_parse_index_candles(rows: List[list], interval: str, now_ms: int) -> List[list]:
+    step = TF_MS[interval]
+    out: List[list] = []
+    for k in rows:
+        open_ts = int(k[0])
+        close_ts = open_ts + step - 1
+        if close_ts >= now_ms:
+            continue
+        out.append([
+            open_ts,
+            float(k[1]),
+            float(k[2]),
+            float(k[3]),
+            float(k[4]),
+            0.0,
+            close_ts,
+        ])
+    return out
+
+
+def _bitget_fetch_closed_index_1h(symbol: str, limit: int = 72) -> List[list]:
+    now_ms = int(time.time() * 1000)
+    url = (
+        f"{BITGET_BASE}/api/v2/mix/market/history-index-candles"
+        f"?symbol={symbol}&productType=USDT-FUTURES&granularity=1H&limit={min(200, limit + 3)}"
+    )
+    resp = _http_get_json(url)
+    if str(resp.get("code")) != "00000":
+        raise RuntimeError(f"Bitget index candles error: {resp.get('code')} {resp.get('msg')}")
+    bars = _bitget_parse_index_candles(resp.get("data") or [], "1h", now_ms)
+    bars.sort(key=lambda x: x[0])
+    return bars[-limit:]
+
+
+def _to_okx_index_id(symbol: str) -> str:
+    base = symbol[:-4] if symbol.endswith("USDT") else symbol.split("-")[0]
+    return f"{base}-USD"
+
+
+def _okx_parse_index_candles(rows: List[list], interval: str, now_ms: int) -> List[list]:
+    step = TF_MS[interval]
+    out: List[list] = []
+    for k in rows:
+        open_ts = int(k[0])
+        close_ts = open_ts + step - 1
+        confirm = str(k[5]) if len(k) > 5 else "1"
+        if confirm != "1" or close_ts >= now_ms:
+            continue
+        out.append([
+            open_ts,
+            float(k[1]),
+            float(k[2]),
+            float(k[3]),
+            float(k[4]),
+            0.0,
+            close_ts,
+        ])
+    return out
+
+
+def _okx_fetch_closed_index_1h(symbol: str, limit: int = 72) -> List[list]:
+    now_ms = int(time.time() * 1000)
+    inst_id = _to_okx_index_id(symbol)
+    url = f"{OKX_BASE}/api/v5/market/index-candles?instId={inst_id}&bar=1H&limit={min(100, limit + 3)}"
+    resp = _http_get_json(url)
+    if str(resp.get("code")) != "0":
+        raise RuntimeError(f"OKX index candles error: {resp.get('code')} {resp.get('msg')}")
+    bars = _okx_parse_index_candles(resp.get("data") or [], "1h", now_ms)
+    bars.sort(key=lambda x: x[0])
+    return bars[-limit:]
+
+
+def _fetch_index_1h_safe(symbol: str, preferred: str = "bitget", limit: int = 72) -> Tuple[List[list], str]:
+    """Fetch strictly closed international spot index (XAG/USD) 1H klines; never raises."""
+    order = ["bitget", "okx"] if preferred == "bitget" else ["okx", "bitget"]
+    for src in order:
+        try:
+            bars = _bitget_fetch_closed_index_1h(symbol, limit) if src == "bitget" else _okx_fetch_closed_index_1h(symbol, limit)
+            if bars:
+                return bars, src
+        except Exception:
+            continue
+    return [], ""
+
+
 def _fetch_bitget_symbol(
     symbol: str,
     limit_15m: int,
@@ -167,12 +252,15 @@ def _fetch_bitget_symbol(
     limit_1d: int,
     limit_funding: int,
 ) -> Dict[str, Any]:
+    idx_1h, idx_src = _fetch_index_1h_safe(symbol, preferred="bitget")
     return {
         "source": "bitget",
+        "index_source": idx_src,
         "15m": _bitget_fetch_closed_klines(symbol, "15m", limit_15m),
         "1h": _bitget_fetch_closed_klines(symbol, "1h", limit_1h),
         "4h": _bitget_fetch_closed_klines(symbol, "4h", limit_4h),
         "1d": _bitget_fetch_closed_klines(symbol, "1d", limit_1d),
+        "index_1h": idx_1h,
         "funding": _bitget_fetch_funding(symbol, limit_funding),
     }
 
@@ -262,12 +350,15 @@ def _fetch_okx_symbol(
     limit_1d: int,
     limit_funding: int,
 ) -> Dict[str, Any]:
+    idx_1h, idx_src = _fetch_index_1h_safe(symbol, preferred="okx")
     return {
         "source": "okx",
+        "index_source": idx_src,
         "15m": _okx_fetch_closed_klines(symbol, "15m", limit_15m),
         "1h": _okx_fetch_closed_klines(symbol, "1h", limit_1h),
         "4h": _okx_fetch_closed_klines(symbol, "4h", limit_4h),
         "1d": _okx_fetch_closed_klines(symbol, "1d", limit_1d),
+        "index_1h": idx_1h,
         "funding": _okx_fetch_funding(symbol, limit_funding),
     }
 
@@ -282,7 +373,7 @@ def fetch_symbol_data(
     primary: str = "bitget",
     fallbacks: Tuple[str, ...] = ("okx",),
 ) -> Dict[str, Any]:
-    """Fetch strictly closed 15m/1h/4h/1d klines + recent 4h funding rates with failover."""
+    """Fetch strictly closed 15m/1h/4h/1d klines + XAG/USD spot index 1h + recent 4h funding rates with failover."""
     order = [primary] + [fb for fb in fallbacks if fb != primary]
     errors: List[str] = []
     for ex in order:
@@ -314,8 +405,10 @@ def fetch_all_symbols(
 
 if __name__ == "__main__":
     d = fetch_symbol_data("XAGUSDT")
+    idx_px = d["index_1h"][-1][4] if d.get("index_1h") else 0.0
+    basis = ((d["15m"][-1][4] - idx_px) / idx_px * 100.0) if idx_px > 0 else 0.0
     print(
         f"XAGUSDT [{d['source']}] fetched: 15m={len(d['15m'])}, 1h={len(d['1h'])}, "
-        f"4h={len(d['4h'])}, 1d={len(d['1d'])}, funding={len(d['funding'])}, "
-        f"last_px={d['15m'][-1][4]:.3f}"
+        f"4h={len(d['4h'])}, 1d={len(d['1d'])}, index_1h={len(d.get('index_1h', []))} ({d.get('index_source','')}), "
+        f"funding={len(d['funding'])}, last_px={d['15m'][-1][4]:.3f}, idx_px={idx_px:.3f} (basis={basis:+.3f}%)"
     )

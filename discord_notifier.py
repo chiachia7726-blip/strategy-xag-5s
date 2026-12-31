@@ -291,10 +291,21 @@ def send_daily_report(engine: PaperBotEngine, title_prefix: str = "📊 每日�
     if t2_lines:
         fields.append({"name": f"🎯 待成交 T2 洗盤掛單 ({len(t2_lines)})", "value": "\n".join(t2_lines), "inline": False})
 
+    idx_px = snap.get("intl_index_px")
+    basis_pct = snap.get("intl_basis_pct")
+    idx_src = str(snap.get("index_source") or "").upper()
+    if idx_px and basis_pct is not None:
+        bg_th = float(engine.acc.get("basis_guard", {}).get("max_adverse_basis_pct", 0.005)) * 100.0
+        bg_flag = " ⚠️極端基差防呆觸發區" if abs(basis_pct) >= bg_th else "（正常）"
+        idx_line = f"國際銀價 ({idx_src or 'XAG/USD'})：**`{fmt_price(idx_px)}`**｜基差 **`{basis_pct:+.3f}%`**{bg_flag}\n"
+    else:
+        idx_line = "國際銀價 (XAG/USD)：暫缺（自動降級純合約）\n"
+
     fields.append({
         "name": f"📡 {sym} 即時盤況（{src}）與護盾",
         "value": (
             f"現價 **`{fmt_price(px_now)}`**｜4H ADX `{snap.get('adx4h', 0):.1f}`｜1D ADX `{snap.get('adx1d', 0):.1f}`｜4H ATR `{snap.get('atr4h_pct', 0):.2f}%`\n"
+            f"{idx_line}"
             f"近 4H 資金費：`{snap.get('last_funding_4h_pct', 0):+.4f}%`｜護盾：{_fmt_shield_status(snap)}\n"
             f"財經日曆：{news_s}"
         ),

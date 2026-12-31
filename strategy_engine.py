@@ -309,6 +309,7 @@ def precompute_symbol_context(
     k1h = raw_sym.get("1h", [])
     k4h = raw_sym["4h"]
     k1d = raw_sym["1d"]
+    k_idx1h = raw_sym.get("index_1h", [])
     fr_list = raw_sym.get("funding", [])
 
     e2_cfg = cfg_engines["E2"]
@@ -339,15 +340,23 @@ def precompute_symbol_context(
             v_sum -= k4h[idx_v - vol_ma_p][5]
         vol4h_ma20.append(v_sum / min(idx_v + 1, vol_ma_p))
 
+    idx1h_close = [
+        int(b[6]) if len(b) > 6 else (int(b[0]) + BAR_1H_MS - 1)
+        for b in k_idx1h
+    ]
+
     return {
         "source": raw_sym.get("source", "bitget"),
+        "index_source": raw_sym.get("index_source", ""),
         "15m": k15,
         "1h": k1h,
         "4h": k4h,
         "1d": k1d,
+        "index_1h": k_idx1h,
         "1h_close": [b[6] for b in k1h],
         "4h_close": [b[6] for b in k4h],
         "1d_close": [b[6] for b in k1d],
+        "index_1h_close": idx1h_close,
         "funding_map": funding_map,
         "funding_ts_sorted": funding_ts_sorted,
         "ema4h_mid": compute_ema(c4h, int(e1b_cfg.get("kc_ema_period", 20))),
@@ -623,6 +632,33 @@ class PaperBotEngine:
         if pay_rate >= half_th:
             return 0.5, f" (高資金費{avg_fr*100:+.3f}%減半倉)"
         return 1.0, ""
+
+    def _basis_guard_check(self, ctx: Dict[str, Any], ref_ts: int, px_now: float, side: str) -> Tuple[bool, str]:
+        """v1.1.0: Blocks chasing when perp trades at extreme adverse basis vs international XAG/USD spot index.
+        Gracefully degrades (allows trade) if index data is missing or stale beyond max_index_age_minutes."""
+        bg = self.acc.get("basis_guard", {})
+        if not bg.get("enabled", True) or px_now <= 0:
+            return True, ""
+        k_idx = ctx.get("index_1h") or []
+        idx_closes = ctx.get("index_1h_close") or []
+        if not k_idx or not idx_closes:
+            return True, ""
+        i_idx = _closed_idx(idx_closes, ref_ts)
+        if i_idx < 0:
+            return True, ""
+        max_age_ms = int(float(bg.get("max_index_age_minutes", 120)) * 60 * 1000)
+        age_ms = ref_ts - int(idx_closes[i_idx])
+        if age_ms < 0 or age_ms > max_age_ms:
+            return True, ""
+        idx_px = float(k_idx[i_idx][4])
+        if idx_px <= 0:
+            return True, ""
+        basis = (px_now - idx_px) / idx_px
+        adverse = basis if side == "LONG" else -basis
+        max_adv = float(bg.get("max_adverse_basis_pct", 0.005))
+        if adverse >= max_adv:
+            return False, f"極端不利基差({basis*100:+.2f}% vs 國際銀價{fmt_price(idx_px)})跳過追單"
+        return True, ""
 
     def _macro_shield_scale(self, ctx: Dict[str, Any], idx1d: int, side: str) -> Tuple[float, str]:
         """Bidirectional 1D EMA50 macro shield: halves counter-trend entries in strong bull/bear markets."""
@@ -1072,10 +1108,24 @@ class PaperBotEngine:
             and ctx["ema1d_fast"][-1] > ctx["ema1d_slow"][-1]
             and ctx["ema4h_e5_fast"][-1] > ctx["ema4h_50"][-1] > ctx["ema4h_e5_macro"][-1]
         )
+        intl_index_px = None
+        intl_basis_pct = None
+        k_idx1h = ctx.get("index_1h") or []
+        idx_closes = ctx.get("index_1h_close") or []
+        max_age_ms = int(float(self.acc.get("basis_guard", {}).get("max_index_age_minutes", 120)) * 60 * 1000)
+        if k_idx1h and idx_closes and k15:
+            last_idx_close = int(idx_closes[-1])
+            if abs(now_bar_ts - last_idx_close) <= max_age_ms and float(k_idx1h[-1][4]) > 0:
+                intl_index_px = float(k_idx1h[-1][4])
+                intl_basis_pct = round((float(k15[-1][4]) - intl_index_px) / intl_index_px * 100.0, 4)
+
         self.state["last_snapshot"][sym] = {
             "source": ctx.get("source", "bitget"),
+            "index_source": ctx.get("index_source", ""),
             "ts": k15[-1][0],
             "price": k15[-1][4],
+            "intl_index_px": intl_index_px,
+            "intl_basis_pct": intl_basis_pct,
             "adx4h": round(ctx["adx4h"][-1], 2) if ctx["adx4h"] else 0.0,
             "atr4h_pct": round(ctx["atr4h"][-1] / k4h[-1][4] * 100.0, 3) if k4h else 0.0,
             "adx1d": round(ctx["adx1d"][-1], 2) if ctx["adx1d"] else 0.0,
@@ -1453,10 +1503,11 @@ class PaperBotEngine:
             elif c4 < d_lo and c4 < mac:
                 side = "SHORT"
             if side:
+                bg_ok, _ = self._basis_guard_check(ctx, bar_end_ts, px_now, side)
                 f_sc, f_note = self._funding_congestion_scale(ctx, bar_end_ts, side)
                 m_sc, m_note = self._macro_shield_scale(ctx, idx1d, side)
                 tot_sc = f_sc * m_sc
-                if tot_sc > 0:
+                if bg_ok and tot_sc > 0:
                     sl = (px_now - sl_m * a4) if side == "LONG" else (px_now + sl_m * a4)
                     self._open_position(
                         sym, "E2", side, bar_end_ts, px_now, sl, tp1_r, tp1_f, None,
@@ -1496,10 +1547,11 @@ class PaperBotEngine:
             req_e2 = bool(e1b.get("require_e2_same_side", True))
             e2_ok = (not req_e2) or (k_e2 in self.state["positions"] and self.state["positions"][k_e2]["side"] == sig)
             if sig and e2_ok:
+                bg_ok, _ = self._basis_guard_check(ctx, bar_end_ts, px_now, sig)
                 f_sc, f_note = self._funding_congestion_scale(ctx, bar_end_ts, sig)
                 m_sc, m_note = self._macro_shield_scale(ctx, idx1d, sig)
                 tot_sc = f_sc * m_sc
-                if tot_sc > 0:
+                if bg_ok and tot_sc > 0:
                     sl_m = float(e1b.get("sl_atr_mult", 2.4))
                     sl = (px_now - sl_m * a4) if sig == "LONG" else (px_now + sl_m * a4)
                     tp1_r = float(e1b.get("tp1_r", 1.2))
@@ -1538,10 +1590,11 @@ class PaperBotEngine:
                     sl = b4[2] * (1.0 + float(e3.get("sl_buffer_pct", 0.004)))
                     sl_pct = (sl - px_now) / px_now
                     if float(e3.get("min_sl_pct", 0.008)) <= sl_pct <= float(e3.get("max_sl_pct", 0.085)):
+                        bg_ok, _ = self._basis_guard_check(ctx, bar_end_ts, px_now, "SHORT")
                         f_sc, f_note = self._funding_congestion_scale(ctx, bar_end_ts, "SHORT")
                         m_sc, m_note = self._macro_shield_scale(ctx, idx1d, "SHORT")
                         tot_sc = f_sc * m_sc
-                        if tot_sc > 0:
+                        if bg_ok and tot_sc > 0:
                             pat_zh = "嚴格M頭平行頂" if ptype == "M_TOP" else "5日前高阻力位"
                             mac_tag = "｜4H<EMA200" if e3.get("require_below_4h_ema200", True) else ""
                             note = f"{pat_zh} {fmt_price(lvl)} 假突破插針+{pen*100:.2f}%收回{mac_tag}{f_note}{m_note}"
@@ -1593,26 +1646,28 @@ class PaperBotEngine:
                         note = f"1D ADX={ctx['adx1d'][idx1d]:.1f}≥{min_adx:.0f}｜EMA10/30 空頭排列"
 
             if side:
-                avg_fr = _recent_funding_avg(ctx, bar_end_ts, 18)
-                pay_fr = avg_fr if side == "LONG" else -avg_fr
-                eq_ref = max(float(self.state["equity"]), 200.0)
-                vol_u = float(e4.get("daily_vol_target_usdt", 10.0)) * self.risk_scale
-                max_l = float(e4.get("max_single_leverage", 2.5))
-                notional = min(vol_u / max(atr_pct, 0.008), eq_ref * max_l)
-                if pay_fr > float(e4.get("high_funding_4h_threshold", 0.0002)):
-                    notional *= float(e4.get("high_funding_long_scale", 0.5))
-                    note += " (高資金費自動減半倉)"
-                m_sc, m_note = self._macro_shield_scale(ctx, idx1d, side)
-                if m_sc != 1.0:
-                    notional *= m_sc
-                    note += m_note
-                sl_m = float(e4.get("sl_atr_mult", 3.0))
-                sl = (px_now - sl_m * ad) if side == "LONG" else (px_now + sl_m * ad)
-                self._open_position(
-                    sym, "E4", side, bar_end_ts, px_now, sl, None, 0.0, None,
-                    0.0, 0.0, max_l, "atr_1d", float(e4.get("trail_atr_mult", 3.0)),
-                    fixed_notional=notional, signal_note=note, events=events,
-                )
+                bg_ok, _ = self._basis_guard_check(ctx, bar_end_ts, px_now, side)
+                if bg_ok:
+                    avg_fr = _recent_funding_avg(ctx, bar_end_ts, 18)
+                    pay_fr = avg_fr if side == "LONG" else -avg_fr
+                    eq_ref = max(float(self.state["equity"]), 200.0)
+                    vol_u = float(e4.get("daily_vol_target_usdt", 10.0)) * self.risk_scale
+                    max_l = float(e4.get("max_single_leverage", 2.5))
+                    notional = min(vol_u / max(atr_pct, 0.008), eq_ref * max_l)
+                    if pay_fr > float(e4.get("high_funding_4h_threshold", 0.0002)):
+                        notional *= float(e4.get("high_funding_long_scale", 0.5))
+                        note += " (高資金費自動減半倉)"
+                    m_sc, m_note = self._macro_shield_scale(ctx, idx1d, side)
+                    if m_sc != 1.0:
+                        notional *= m_sc
+                        note += m_note
+                    sl_m = float(e4.get("sl_atr_mult", 3.0))
+                    sl = (px_now - sl_m * ad) if side == "LONG" else (px_now + sl_m * ad)
+                    self._open_position(
+                        sym, "E4", side, bar_end_ts, px_now, sl, None, 0.0, None,
+                        0.0, 0.0, max_l, "atr_1d", float(e4.get("trail_atr_mult", 3.0)),
+                        fixed_notional=notional, signal_note=note, events=events,
+                    )
 
         # =====================================================================
         # ENGINE E5 (4H Bull-Trend EMA20 Pullback LONG — Silver Bull Hero)
@@ -1649,8 +1704,9 @@ class PaperBotEngine:
                 sl = min(b4[3], pb4[3]) - float(e5.get("sl_atr_mult", 0.8)) * a4
                 sl_pct = (px_now - sl) / px_now
                 if float(e5.get("min_sl_pct", 0.008)) <= sl_pct <= float(e5.get("max_sl_pct", 0.085)):
+                    bg_ok, _ = self._basis_guard_check(ctx, bar_end_ts, px_now, "LONG")
                     f_sc, f_note = self._funding_congestion_scale(ctx, bar_end_ts, "LONG")
-                    if f_sc > 0:
+                    if bg_ok and f_sc > 0:
                         note = f"1D牛市確認｜4H多頭排列(EMA20>50>200)回踩EMA20收陽{f_note}"
                         self._open_position(
                             sym, "E5", "LONG", bar_end_ts, px_now, sl,
